@@ -1,9 +1,14 @@
 import express from 'express';
 import http from 'http';
-import { WebSocketServer, WebSocket } from 'ws';
+import { WebSocketServer } from 'ws';
+import { CONFIG } from './config';
+import { CLIENT_MSG, SERVER_MSG, ERR } from './protocol';
+import { PlayerRegistry, send, sendError } from './players';
+import { RoomManager } from './rooms';
+import { ChatService } from './chat';
+import { ChatLogStore } from './db';
 
 const app = express();
-const port = process.env.PORT || 3000;
 
 // 建立 HTTP 伺服器
 const server = http.createServer(app);
@@ -11,72 +16,81 @@ const server = http.createServer(app);
 // 建立 WebSocket 伺服器
 const wss = new WebSocketServer({ server });
 
-interface PlayerData {
-    id: string;
-    ws: WebSocket;
-    position?: { x: number, y: number, z: number };
-    rotation?: number;
-}
+// ─── 服務組裝 ───────────────────────────────────────────────
+const store = new ChatLogStore(CONFIG.dbPath);
+const registry = new PlayerRegistry();
+const rooms = new RoomManager(CONFIG.chatHistorySize, (room, limit) => store.recent(room, limit));
+const chat = new ChatService(registry, rooms, store);
 
-// 儲存目前連線的玩家
-const clients = new Map<string, PlayerData>();
+// 聊天記錄 retention：啟動先清一次，之後定期清
+const purged = store.cleanup(CONFIG.chatRetentionDays);
+console.log(`[Server] Retention：清除 ${purged} 筆超過 ${CONFIG.chatRetentionDays} 天的聊天記錄`);
+setInterval(() => {
+    const n = store.cleanup(CONFIG.chatRetentionDays);
+    if (n > 0) console.log(`[Server] Retention：清除 ${n} 筆過期聊天記錄`);
+}, CONFIG.retentionSweepMs).unref();
 
-wss.on('connection', (ws: WebSocket) => {
-    const playerId = Math.random().toString(36).substring(2, 9);
-    console.log(`[Server] 玩家連線: ${playerId}`);
+// ─── 連線生命週期 ───────────────────────────────────────────
+wss.on('connection', (ws) => {
+    const player = registry.create(ws, CONFIG.defaultRoom);
+    console.log(`[Server] 玩家連線: ${player.id}`);
 
-    const newPlayer: PlayerData = { id: playerId, ws };
-    clients.set(playerId, newPlayer);
+    // 心跳：收到 pong 代表連線還活著
+    ws.on('pong', () => { player.isAlive = true; });
 
-    // 1. 告知該玩家他的 ID 以及目前已在線的其他玩家
-    const existingPlayers = Array.from(clients.values())
-        .filter(p => p.id !== playerId)
-        .map(p => ({
-            id: p.id,
-            position: p.position,
-            rotation: p.rotation
-        }));
+    // 加入預設房間（對同房其他人廣播 ENTER），並回 INIT
+    const others = rooms.join(player, CONFIG.defaultRoom);
+    send(player, {
+        type: SERVER_MSG.INIT,
+        id: player.id,
+        room: player.room,
+        others,
+        chatHistory: rooms.history(player.room),
+    });
 
-    ws.send(JSON.stringify({
-        type: 'INIT',
-        id: playerId,
-        others: existingPlayers
-    }));
-
-    // 2. 告知其他人有新玩家加入
-    broadcast({
-        type: 'ENTER',
-        id: playerId
-    }, playerId);
-
-    // 監聽訊息
-    ws.on('message', (message: string) => {
+    ws.on('message', (raw) => {
         try {
-            const data = JSON.parse(message);
-            console.log(`[Server] 收到來自 ${playerId} 的訊息: type=${data.type}`);
+            const data = JSON.parse(raw.toString());
+            console.log(`[Server] 收到來自 ${player.id} 的訊息: type=${data.type}`);
 
-            // 處理位移同步
-            if (data.type === 'MOVE') {
-                newPlayer.position = data.position;
-                newPlayer.rotation = data.rotation;
+            // 位移同步（action 動作夾帶在 MOVE 裡，例如 WAVE / DANCE / SIT）
+            if (data.type === CLIENT_MSG.MOVE) {
+                player.position = data.position;
+                player.rotation = data.rotation;
 
-                // 廣播給其他玩家 (Broadcast)
-                console.log(`[Server] 廣播 ${playerId} 的位置給其他人`);
-                broadcast({
-                    type: 'UPDATE',
-                    id: playerId,
+                const update: Record<string, unknown> = {
+                    type: SERVER_MSG.UPDATE,
+                    id: player.id,
                     position: data.position,
-                    rotation: data.rotation
-                }, playerId);
+                    rotation: data.rotation,
+                };
+                // 轉發動作欄位，讓其他客戶端能觸發揮手/跳舞/坐下等動畫
+                if (typeof data.action === 'string' && data.action.length > 0) {
+                    update.action = data.action;
+                }
+                rooms.broadcast(player.room, update, player.id);
             }
 
-            // 處理聊天訊息
-            if (data.type === 'CHAT') {
-                broadcast({
-                    type: 'CHAT',
-                    id: playerId,
-                    message: data.message
+            // 聊天（公開 / 私訊）
+            else if (data.type === CLIENT_MSG.CHAT) {
+                chat.handle(player, data);
+            }
+
+            // 切換房間（OfficeScene ↔ GameRoom）
+            else if (data.type === CLIENT_MSG.JOIN_ROOM) {
+                if (typeof data.room !== 'string' || data.room.trim().length === 0 || data.room.length > 50) {
+                    sendError(player, ERR.INVALID_ROOM, 'room 必須是 1–50 字的字串');
+                    return;
+                }
+                const roomName = data.room.trim();
+                const roomOthers = rooms.join(player, roomName);
+                send(player, {
+                    type: SERVER_MSG.ROOM_JOINED,
+                    room: roomName,
+                    others: roomOthers,
+                    chatHistory: rooms.history(roomName),
                 });
+                console.log(`[Server] ${player.id} 進入房間: ${roomName}`);
             }
 
         } catch (e) {
@@ -84,42 +98,50 @@ wss.on('connection', (ws: WebSocket) => {
         }
     });
 
-    // 斷線處理
+    // 斷線處理：從房間移除（廣播 LEAVE）+ 從名冊移除
     ws.on('close', () => {
-        console.log(`[Server] 玩家斷線: ${playerId}`);
-        clients.delete(playerId);
-        
-        // 告知其他人該玩家離開了
-        broadcast({
-            type: 'LEAVE',
-            id: playerId
-        });
+        console.log(`[Server] 玩家斷線: ${player.id}`);
+        rooms.leave(player);
+        registry.remove(player.id);
     });
 
     ws.on('error', (error) => {
-        console.error(`[Server] 玩家 ${playerId} 發生錯誤:`, error);
+        console.error(`[Server] 玩家 ${player.id} 發生錯誤:`, error);
     });
 });
 
-/**
- * 廣播訊息給玩家
- * @param data 要傳送的資料
- * @param excludeId 要排除的玩家 ID (選填)
- */
-function broadcast(data: any, excludeId?: string) {
-    const payload = JSON.stringify(data);
-    clients.forEach((client, id) => {
-        if (id !== excludeId && client.ws.readyState === WebSocket.OPEN) {
-            client.ws.send(payload);
+// 心跳：定期 ping 所有連線；沒回 pong 的視為死連線並強制斷開，
+// 讓 close handler 走正常的清理 + LEAVE 廣播流程
+const heartbeatTimer = setInterval(() => {
+    for (const player of registry.all()) {
+        if (!player.isAlive) {
+            console.log(`[Server] 心跳逾時，強制斷開: ${player.id}`);
+            player.ws.terminate();
+            continue;
         }
-    });
-}
+        player.isAlive = false;
+        player.ws.ping();
+    }
+}, CONFIG.heartbeatIntervalMs);
 
+wss.on('close', () => clearInterval(heartbeatTimer));
+
+// ─── HTTP 路由 ──────────────────────────────────────────────
 app.get('/', (req, res) => {
     res.send('Cathay Crossing Backend is running!');
 });
 
-server.listen(port, () => {
-    console.log(`[Server] 伺服器已啟動於 http://localhost:${port}`);
-    console.log(`[Server] WebSocket 網址: ws://localhost:${port}`);
+// 線上狀態總覽（手動測試 / 監控用）
+app.get('/status', (req, res) => {
+    res.json({
+        players: registry.count,
+        rooms: rooms.summary(),
+        chatRange: CONFIG.chatRange,
+    });
+});
+
+server.listen(CONFIG.port, () => {
+    console.log(`[Server] 伺服器已啟動於 http://localhost:${CONFIG.port}`);
+    console.log(`[Server] WebSocket 網址: ws://localhost:${CONFIG.port}`);
+    console.log(`[Server] 預設房間: ${CONFIG.defaultRoom}｜聊天距離過濾: ${CONFIG.chatRange > 0 ? CONFIG.chatRange + 'm' : '關閉'}｜DB: ${CONFIG.dbPath}`);
 });

@@ -1,1 +1,4 @@
 node_modules/
+dist/
+# SQLite 聊天記錄（本機資料，不進版控）
+data/
